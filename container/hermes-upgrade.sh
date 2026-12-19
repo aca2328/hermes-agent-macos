@@ -4,11 +4,11 @@
 #
 #   hermes-upgrade.sh            check, and upgrade if a newer release exists
 #   hermes-upgrade.sh --check    report only; never pull, recreate or test
-#   hermes-upgrade.sh --force    re-run the upgrade even if already current
+#   hermes-upgrade.sh --force    run even if already current, or if this release
+#                                was already tried and rolled back
 #
-# Only version tags (vX.Y.Z[.N] — upstream moved from vYYYY.M.D to v0.x.y in
-# Oct 2026) are considered. The rolling `latest`/`stable`/`main` tags and the
-# `-desktop`/`rc.` variants are deliberately ignored: they move without review.
+# Only GitHub's latest stable release is considered, and only if it is newer than
+# what is installed. A release that fails verification is not retried.
 #
 # Disk: only the host platform is pulled, the upgrade stops before touching
 # anything if free space is low, and a verified upgrade deletes every hermes
@@ -24,12 +24,12 @@ set -u
 CONF="${0:A:h}/hermes-container.conf"
 HERMES_CONF="$CONF"
 LOG="$HOME/Library/Logs/hermes-upgrade.log"
-# Runtime state, deliberately NOT in the repo: a repo-relative lock would dirty
-# the working tree on every run.
-LOCK="$HOME/Library/Application Support/HermesAgent/.upgrade.lock"
-CURL=/usr/bin/curl
-PY=/usr/local/bin/python3
-[ -x "$PY" ] || PY=/usr/bin/python3
+# Runtime state, deliberately NOT in the repo: it would dirty the working tree.
+STATE="$HOME/Library/Application Support/HermesAgent"
+LOCK="$STATE/upgrade.lock"
+FAILED_TAG="$STATE/failed-tag"
+# Copied while the container is stopped, so the databases are consistent.
+SAVED="$HOME/.hermes/backups/pre-upgrade"
 
 MODE="run"
 [ "${1:-}" = "--check" ] && MODE="check"
@@ -45,12 +45,14 @@ notify() { /usr/bin/osascript -e "display notification \"$2\" with title \"$1\""
 source "$CONF" || { log "FATAL: could not load $CONF"; exit 3; }
 [ -x "$CONTAINER_BIN" ] || { log "FATAL: $CONTAINER_BIN not executable"; exit 3; }
 
-# Serialize against the boot script and any concurrent run.
-if ! /bin/mkdir "$LOCK" 2>/dev/null; then
-  log "another hermes-upgrade run holds the lock ($LOCK) — exiting"
+# One run at a time. The kernel drops the lock when this process ends, however it
+# ends, so a crash cannot leave it behind.
+zmodload zsh/system
+/bin/mkdir -p "$STATE"; : >> "$LOCK"
+if ! zsystem flock -t 0 -f LOCK_FD "$LOCK" 2>/dev/null; then
+  log "another hermes-upgrade run holds the lock — exiting"
   exit 0
 fi
-trap '/bin/rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
 
 HERMES_BIN=/opt/hermes/.venv/bin/hermes
 cexec() { "$CONTAINER_BIN" exec -u hermes "$HERMES_CONTAINER" "$@"; }
@@ -58,55 +60,54 @@ cexec() { "$CONTAINER_BIN" exec -u hermes "$HERMES_CONTAINER" "$@"; }
 # ---- current tag: the running container is authoritative, conf is the fallback
 current_tag() {
   "$CONTAINER_BIN" inspect "$HERMES_CONTAINER" 2>/dev/null \
-    | "$PY" -c 'import sys,json
-try:
-    ref=json.load(sys.stdin)[0]["configuration"]["image"]["reference"]
-    print(ref.rsplit(":",1)[-1])
-except Exception:
-    pass' 2>/dev/null
+    | /usr/bin/jq -r '.[0].configuration.image.reference // "" | split(":") | last // ""' 2>/dev/null
 }
 
-# ---- newest published release tag on Docker Hub
-# Returns 1 if Docker Hub is unreachable, 2 if it answered but no tag matched.
+# ---- newest stable release (GitHub excludes pre-releases and drafts here)
 latest_tag() {
-  local body
-  body="$("$CURL" -sf -m 30 \
-    "https://hub.docker.com/v2/repositories/${HERMES_IMAGE_REPO}/tags?page_size=50&ordering=last_updated")" \
-    || return 1
-  print -r -- "$body" | "$PY" -c 'import sys,json,re
-try:
-    rows=json.load(sys.stdin).get("results",[])
-except Exception:
-    sys.exit(2)
-pat=re.compile(r"^v\d+\.\d+\.\d+(\.\d+)?$")
-for t in rows:                      # already newest-first
-    if pat.match(t["name"]):
-        print(t["name"]); break
-else:
-    sys.exit(2)'
+  /usr/bin/curl -sf -m 30 "https://api.github.com/repos/NousResearch/hermes-agent/releases/latest" \
+    | /usr/bin/jq -r '.tag_name // ""' 2>/dev/null
 }
 
 CUR="$(current_tag)"
 [ -n "$CUR" ] || CUR="$HERMES_IMAGE_TAG"
 NEW="$(latest_tag)"
-case $? in
-  1) log "could not reach Docker Hub — leaving $CUR in place"; exit 0 ;;
-  2) log "WARNING: Docker Hub answered but no release tag matched — tag scheme changed? leaving $CUR in place"
-     notify "Hermes upgrade check" "No release tag recognised on Docker Hub"
-     exit 0 ;;
-esac
+if [ -z "$NEW" ]; then
+  log "could not read the latest release from GitHub — leaving $CUR in place"; exit 0
+fi
+if ! print -r -- "$NEW" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
+  log "WARNING: unexpected release tag '$NEW' — tag scheme changed? leaving $CUR in place"
+  notify "Hermes upgrade check" "Unexpected release tag on GitHub"
+  exit 0
+fi
 
 log "installed=$CUR  latest_release=$NEW  mode=$MODE"
 
 if [ "$CUR" = "$NEW" ] && [ "$MODE" != "force" ]; then
   log "up to date"
+  # A run killed between creating the container and recording its tag.
+  if [ "$MODE" = "run" ] && [ "$HERMES_IMAGE_TAG" != "$CUR" ]; then
+    log "WARNING: config said $HERMES_IMAGE_TAG but $CUR is running — recording $CUR"
+    hermes_set_tag "$CUR"
+  fi
   [ "$MODE" = "check" ] && notify "Hermes" "Up to date ($CUR)"
+  exit 0
+fi
+
+autoload -Uz is-at-least
+if [ "$CUR" != "$NEW" ] && is-at-least "${NEW#v}" "${CUR#v}"; then
+  log "latest release $NEW is older than $CUR — leaving $CUR in place"
   exit 0
 fi
 
 if [ "$MODE" = "check" ]; then
   log "UPDATE AVAILABLE: $CUR -> $NEW (check mode, nothing changed)"
   notify "Hermes update available" "$CUR → $NEW"
+  exit 0
+fi
+
+if [ "$MODE" = "run" ] && [ "$(/bin/cat "$FAILED_TAG" 2>/dev/null)" = "$NEW" ]; then
+  log "$NEW already failed verification — waiting for the next release (--force retries it)"
   exit 0
 fi
 
@@ -121,13 +122,8 @@ if (( ${FREE_KB:-0} < MIN_FREE_KB )); then
   exit 1
 fi
 
-STAMP="$(date '+%Y%m%d-%H%M%S')"
-log "backing up state before upgrading"
-cexec "$HERMES_BIN" backup --quick -o "/opt/data/backups/pre-upgrade-${CUR}-${STAMP}.zip" >>"$LOG" 2>&1 \
-  || log "WARNING: hermes backup --quick failed; continuing with the config copy only"
-/bin/mkdir -p "$HOME/.hermes/backups"
-/bin/cp "$HOME/.hermes/config.yaml" "$HOME/.hermes/backups/config.yaml.${CUR}.${STAMP}" \
-  || log "WARNING: could not copy config.yaml aside — rollback will not restore it"
+log "saving a state snapshot before upgrading"
+cexec "$HERMES_BIN" backup --quick >>"$LOG" 2>&1 || log "WARNING: hermes backup --quick failed"
 
 log "pulling ${HERMES_IMAGE_REPO}:${NEW}"
 # Without --platform, every architecture in the manifest is unpacked (~4.7 GB each).
@@ -137,28 +133,88 @@ if ! "$CONTAINER_BIN" image pull --platform linux/arm64 "${HERMES_IMAGE_REPO}:${
   exit 1
 fi
 
-recreate() {  # $1 = tag
+remove_container() {  # fails if the container is still there afterwards
   "$CONTAINER_BIN" stop "$HERMES_CONTAINER" >>"$LOG" 2>&1
   sleep 3
   "$CONTAINER_BIN" rm "$HERMES_CONTAINER" >>"$LOG" 2>&1
   sleep 1
-  hermes_container_create "$1" >>"$LOG" 2>&1
+  ! "$CONTAINER_BIN" list -a 2>/dev/null | /usr/bin/awk '{print $1}' | grep -qx "$HERMES_CONTAINER"
 }
 
-wait_ready() {  # gateway answering, up to ~90s
+# Both only run with the container removed: nothing has these files open.
+save_state() {
+  /bin/rm -rf "$SAVED" && /bin/mkdir -p -m 700 "$SAVED" \
+    && /bin/cp -p "$HOME/.hermes/config.yaml" "$HOME"/.hermes/*.db(N) "$SAVED/"
+}
+restore_state() {
+  local f
+  for f in "$SAVED"/*; do
+    # A journal left by the newer version must not be replayed into the old file.
+    /bin/rm -f "$HOME/.hermes/${f:t}"-{journal,wal,shm}
+    /bin/cp -p "$f" "$HOME/.hermes/${f:t}" || return 1
+  done
+}
+
+# Every port that answered before the upgrade has to answer after it.
+PORTS=()
+for p in api webapp; do hermes_port_ok $p && PORTS+=($p); done
+log "ports to check afterwards: ${PORTS[*]:-none}"
+
+wait_ready() {  # gateway running and its ports answering, up to ~90s
+  local i p ok
   for i in $(seq 1 30); do
     sleep 3
-    cexec "$HERMES_BIN" gateway status 2>/dev/null | grep -q "Gateway is running" && return 0
+    cexec "$HERMES_BIN" gateway status 2>/dev/null | grep -q "Gateway is running" || continue
+    ok=1
+    for p in $PORTS; do hermes_port_ok $p || ok=0; done
+    [ $ok -eq 1 ] && return 0
   done
   return 1
 }
 
+rollback() {  # $1 = why; exits
+  trap '' INT TERM
+  log "$1 — rolling back to $CUR"
+  if ! remove_container; then
+    log "ROLLBACK FAILED — could not remove the $NEW container, manual recovery required"
+    notify "Hermes needs attention" "Could not remove the $NEW container"
+    exit 2
+  fi
+  restore_state || log "WARNING: could not restore all saved state from $SAVED"
+  hermes_container_create "$CUR" >>"$LOG" 2>&1
+  if wait_ready; then
+    log "rolled back to $CUR successfully"
+    notify "Hermes upgrade rolled back" "$NEW: $1"
+    exit 1
+  fi
+  log "ROLLBACK ALSO FAILED — container is down, manual recovery required"
+  notify "Hermes DOWN" "Upgrade and rollback both failed — needs attention"
+  exit 2
+}
+
 log "recreating container on $NEW"
-recreate "$NEW"
+trap '' INT TERM   # no stopping between removing the container and saving its state
+if ! remove_container; then
+  log "FAILED: could not remove the container — restarting it on $CUR"
+  "$CONTAINER_BIN" start "$HERMES_CONTAINER" >>"$LOG" 2>&1
+  notify "Hermes upgrade failed" "Could not remove the old container"
+  wait_ready && exit 1 || exit 2
+fi
+if ! save_state; then
+  log "FAILED: could not save state — going back to $CUR"
+  hermes_container_create "$CUR" >>"$LOG" 2>&1
+  notify "Hermes upgrade blocked" "Could not save state — $NEW not installed"
+  wait_ready && exit 1
+  log "container did not come back up, manual recovery required"
+  notify "Hermes DOWN" "Could not restart $CUR — needs attention"
+  exit 2
+fi
+trap 'rollback "upgrade interrupted"' INT TERM
+hermes_container_create "$NEW" >>"$LOG" 2>&1
 
 # ---------------------------------------------------------------- verify
 FAIL=""
-wait_ready || FAIL="gateway did not come up"
+wait_ready || FAIL="gateway or its ports did not come up"
 
 if [ -z "$FAIL" ]; then
   V="$(cexec "$HERMES_BIN" --version 2>/dev/null | head -1)"
@@ -173,8 +229,8 @@ if [ -z "$FAIL" ]; then
 fi
 
 if [ -z "$FAIL" ]; then
-  OUT="$(cexec "$HERMES_BIN" -z 'Use your terminal tool to run: echo HUP-OK . Report the exact output.' 2>&1 | tail -3)"
-  log "tool check: $OUT"
+  OUT="$(cexec "$HERMES_BIN" -z 'Use your terminal tool to run: echo HUP-OK . Report the exact output.' 2>&1)"
+  log "tool check: $(print -r -- "$OUT" | tail -3)"
   print -r -- "$OUT" | grep -q "HUP-OK" || FAIL="tool-calling check failed"
 fi
 
@@ -200,19 +256,12 @@ print("PAYLOAD", eb, tl)
 fi
 
 if [ -n "$FAIL" ]; then
-  log "VERIFICATION FAILED: $FAIL — rolling back to $CUR"
-  recreate "$CUR"
-  /bin/cp "$HOME/.hermes/backups/config.yaml.${CUR}.${STAMP}" "$HOME/.hermes/config.yaml" 2>/dev/null
-  if wait_ready; then
-    log "rolled back to $CUR successfully"
-    notify "Hermes upgrade rolled back" "$NEW failed: $FAIL"
-    exit 1
-  fi
-  log "ROLLBACK ALSO FAILED — container is down, manual recovery required"
-  notify "Hermes DOWN" "Upgrade and rollback both failed — needs attention"
-  exit 2
+  print -r -- "$NEW" > "$FAILED_TAG"
+  rollback "VERIFICATION FAILED: $FAIL"
 fi
 
+trap - INT TERM
+/bin/rm -f "$FAILED_TAG"
 hermes_set_tag "$NEW"
 log "UPGRADE OK: $CUR -> $NEW (all checks passed)"
 

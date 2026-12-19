@@ -17,19 +17,13 @@
 
 set -u
 
-# ---- layer 1: deny-list. Known-local strings. Extend freely; cheap and exact.
-DENY=(
-  'aca2328'
-  'camerlo'
-  'm4\.sdo'
-  '172\.21\.21'
-  'acadashb'
-  'aviagent'
-  'signal-cli'
-  'mac-health'
-  'claude\.ai/code/session'
-  'LOCAL-ONLY'
-)
+# ---- layer 1: deny-list. Exact strings. The private ones live in a file that
+# is never exported: listing them here would publish what they protect. In the
+# public repo that file is absent and only the generic entries apply.
+PRIVATE_LIST="${0:A:h}/private-strings.txt"
+DENY=('claude.ai/code/session' 'LOCAL-ONLY')
+PRIVATE=()
+[ -r "$PRIVATE_LIST" ] && PRIVATE=(${(f)"$(/usr/bin/grep -vE '^(#|$)' "$PRIVATE_LIST")"})
 
 # ---- layer 2: generic shapes. Catches the class, not the instance.
 #
@@ -75,8 +69,8 @@ report() { print -r -- "  $1"; FOUND=1; SECTION_HITS=$((SECTION_HITS + 1)); }
 scan_tree() {
   local dir="$1" pat hit
 
-  # Text files only, excluding .git and this scanner itself (it contains the
-  # deny-list, so it would flag itself).
+  # Text files only, excluding .git. This scanner holds the generic deny entries
+  # and would flag itself, so only the private strings are checked in it.
   local -a files
   files=(${(f)"$(/usr/bin/find "$dir" -type f \
       -not -path '*/.git/*' \
@@ -90,11 +84,16 @@ scan_tree() {
 
   print -r -- "deny-list"
   SECTION_HITS=0
-  for pat in $DENY; do
+  for pat in $DENY $PRIVATE; do
     # $text, not $shape_files: layer 1 applies to EVERY file, exemptions included.
-    hit="$(/usr/bin/grep -rnIE -- "$pat" $text 2>/dev/null)"
+    hit="$(/usr/bin/grep -nIHF -- "$pat" $text 2>/dev/null)"
     [ -n "$hit" ] && report "MATCH /$pat/:" && print -r -- "$hit" | /usr/bin/sed 's|^|      |'
   done
+  if [ -f "$dir/scripts/check-public.sh" ]; then
+    for pat in $PRIVATE; do
+      /usr/bin/grep -qF -- "$pat" "$dir/scripts/check-public.sh" && report "MATCH /$pat/: in scripts/check-public.sh"
+    done
+  fi
   [ $SECTION_HITS -eq 0 ] && print -r -- "  clean"
 
 
@@ -144,12 +143,7 @@ if [ $SELFTEST -eq 1 ]; then
   FIX="$(/usr/bin/mktemp -d)"
   trap "/bin/rm -rf '$FIX'" EXIT INT TERM
   {
-    print -r -- "user aca2328 lives here"
-    print -r -- "domain m4.sdo.camerlo.org at camerlo"
-    print -r -- "subnet 172.21.21.0/24"
-    print -r -- "siblings acadashb aviagent signal-cli mac-health"
-    print -r -- "session https://claude.ai/code/session_01ABC"
-    print -r -- "marker LOCAL-ONLY here"
+    for pat in $DENY $PRIVATE; do print -r -- "contains $pat here"; done
     print -r -- "path /Users/somebody/GitHub/thing"
     print -r -- "private ip 192.168.4.7 and 172.20.1.1"
     print -r -- "host internal.corp.example.net"
@@ -159,7 +153,7 @@ if [ $SELFTEST -eq 1 ]; then
   # hole: a local value hidden in an exempt file must still be caught.
   {
     print -r -- "# upstream template with a local value smuggled in"
-    print -r -- "SOME_HOST=aca2328.internal.example.net"
+    print -r -- "SOME_VAR=LOCAL-ONLY"
   } > "$FIX/.env.example"
 
   print -r -- "self-test: scanning a fixture containing every target"
@@ -171,7 +165,7 @@ if [ $SELFTEST -eq 1 ]; then
   # Assert EVERY detector fired, not merely that something did. "$FOUND -eq 1"
   # would pass with a single deny-list hit and eight dead detectors.
   MISSED=()
-  for pat in $DENY; do
+  for pat in $DENY $PRIVATE; do
     print -r -- "$OUT" | /usr/bin/grep -qF "MATCH /$pat/" || MISSED+=("deny:$pat")
   done
   print -r -- "$OUT" | /usr/bin/grep -q 'private-range address'  || MISSED+=("shape:rfc1918")
@@ -180,10 +174,10 @@ if [ $SELFTEST -eq 1 ]; then
 
   # The exempt file must be skipped by layer 2 but still caught by layer 1.
   print -r -- "$OUT" | /usr/bin/grep -q 'layer 2 skips'          || MISSED+=("exemption:not-applied")
-  print -r -- "$OUT" | /usr/bin/grep -q '\.env\.example.*aca2328' || MISSED+=("exemption:denylist-hole")
+  print -r -- "$OUT" | /usr/bin/grep -q '\.env\.example.*LOCAL-ONLY' || MISSED+=("exemption:denylist-hole")
 
   if [ ${#MISSED} -eq 0 ]; then
-    print -r -- "self-test PASSED — all ${#DENY} deny-list patterns and 3 generic shapes fired"
+    print -r -- "self-test PASSED — all $((${#DENY} + ${#PRIVATE})) deny-list strings and 3 generic shapes fired"
     exit 0
   fi
   print -r -- "self-test FAILED — these detectors did not fire: ${MISSED[*]}"

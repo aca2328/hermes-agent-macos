@@ -19,7 +19,7 @@ Image: `nousresearch/hermes-agent`, pinned by `HERMES_IMAGE_TAG` in
 ```sh
 git clone <repo-url> hermes-agent-macos
 cd hermes-agent-macos
-cp container/site.conf.example container/site.conf   # set network, subnet, gateway, DNS domain
+cp container/site.conf.example container/site.conf   # set the network name
 ./install.sh --dry-run
 ./install.sh
 ```
@@ -56,17 +56,16 @@ Two LaunchAgents drive it:
 | LaunchAgent | Script | Does |
 |---|---|---|
 | `com.nousresearch.hermes-agent` | `container/start-hermes.sh` | create/start at login |
-| `com.nousresearch.hermes-upgrade` | `container/hermes-upgrade.sh` | check → backup → pull → recreate → verify → roll back on failure |
+| `com.nousresearch.hermes-upgrade` | `container/hermes-upgrade.sh` | check → save state → pull → recreate → verify → roll back on failure |
 
 ## Layout
 
 ```
-install.sh                 symlink / copy / render LaunchAgents, then verify
-verify.sh                  drift check + health probes (8642 → 200, 9119 → 302)
+install.sh                 symlink / render LaunchAgents
+verify.sh                  drift check + health checks
 bin/hermes                 CLI wrapper, execs into the container (symlinked to ~/.local/bin)
 container/                 run flags, site config, boot and upgrade scripts
 launchd/*.plist.example    LaunchAgent templates
-plugins/model-providers/zai/   z.ai error-1210 guard (copied into ~/.hermes)
 skills/                    Claude Code skill for upgrades
 reference/config.yaml      config snapshot, for comparison only
 docs/                      architecture, traps, RCAs
@@ -93,8 +92,9 @@ Commit that diff.
 - Apple `container` cannot swap an image under a running container: upgrades are
   `stop` → `rm` → `run`. `hermes update` does not apply to the published image.
 - Each recreate takes a new IP; address the container as `hermes.<your-dns-domain>`.
-- The zai plugin is verified against `v2026.9.21` and becomes a silent no-op if upstream
-  internals change. Re-check it after upgrades.
+- A release that fails verification is rolled back and not retried; the next release is.
+  `hermes-upgrade.sh --force` retries it.
+- With GLM-5.3, set `model.provider` to `zai`, not `custom` — see [docs/traps.md](docs/traps.md).
 - SQLite WAL on the virtiofs mount can corrupt silently — see
   [docs/rca-2026-09-22-sqlite-wal-virtiofs.md](docs/rca-2026-09-22-sqlite-wal-virtiofs.md).
 - The API server binds `0.0.0.0` with `terminal.backend: local`. Restrict access

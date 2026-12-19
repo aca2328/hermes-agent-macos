@@ -3,7 +3,7 @@
 ## What Hermes is, here
 
 Hermes Agent runs as an **Apple `container`** named `hermes`, from a pinned published
-image (`nousresearch/hermes-agent:vYYYY.M.D`). It is not a normal install, and several
+image (`nousresearch/hermes-agent:vX.Y.Z`). It is not a normal install, and several
 things that look routine are not:
 
 - **The CLI exists only inside the image.** `~/.local/bin/hermes` (this repo's
@@ -35,11 +35,9 @@ All of this lives in exactly one place: `hermes_container_create()` in
 
 `/Users/YOUR_USERNAME/GitHub` **does not exist inside the container**. Verified. So any file
 the *container* reads must be a real file under `~/.hermes` — a symlink into this repo
-dangles on the inside. That is why `plugins/model-providers/zai/__init__.py` is copied
-by `install.sh` rather than symlinked, and why it is the only artifact that can drift.
-`verify.sh` exists to catch that drift.
+dangles on the inside, silently. Copy instead. Nothing needs this today.
 
-Host-only files have no such constraint and are symlinked, so there is only ever one
+Files only the Mac reads have no such constraint and are symlinked, so there is only ever one
 copy: `bin/hermes` and `skills/hermes-container-upgrade`.
 
 ## Ports
@@ -70,9 +68,6 @@ deployment depends on it and a future reader will need to know it exists.
   `sudo container system dns create <your-dns-domain>` routes it on macOS. Every
   container on `<your-network>` auto-registers as `<name>.<your-dns-domain>`, resolvable from
   the Mac and from other containers.
-- **Ollama** runs on the Mac and must be reachable from the container subnet.
-  `start-hermes.sh` resolves the `<your-network>` gateway IP, sets `OLLAMA_HOST`, and restarts
-  Ollama if it is not bound there.
 - **Other containers may share `<your-network>`.** They own their own boot scripts in
   their own repos; this one neither installs nor owns them. If `start-hermes.sh` on your
   machine also starts a sibling container, that is a local arrangement — see
@@ -89,7 +84,7 @@ login
        └─ container/start-hermes.sh
             ├─ sources container/hermes-container.conf   (HERMES_CONF)
             │    └─ which sources container/site.conf    (${HERMES_CONF:h}/site.conf)
-            ├─ waits for the container system, resolves the Ollama gateway
+            ├─ waits for the container system
             └─ starts hermes, or hermes_container_create on the pinned tag if absent
 
 nightly 04:30
@@ -97,8 +92,9 @@ nightly 04:30
        └─ container/hermes-upgrade.sh
             ├─ sources container/hermes-container.conf   (HERMES_CONF, + site.conf)
             ├─ current tag from the running container (conf is the fallback)
-            ├─ newest vYYYY.M.D tag from Docker Hub (latest/main deliberately ignored)
-            ├─ backup → pull → recreate → verify → roll back on failure
+            ├─ latest stable GitHub release, only if newer and not already rolled back
+            ├─ snapshot → pull → save config + databases → recreate → verify (incl. ports)
+            ├─ on failure: restore config + databases, recreate the old version
             └─ hermes_set_tag rewrites HERMES_IMAGE_TAG in the repo conf
 ```
 
@@ -111,14 +107,16 @@ record of the version change. Commit it. `verify.sh` does not treat it as drift.
 Check this combination on your own deployment, because the default is permissive and
 nothing warns you:
 
-**If the API server binds `0.0.0.0` while `terminal.backend` is `local`, work dispatched
-to port 8642 runs unsandboxed as your Mac user.** `API_SERVER_KEY` is the only gate.
-That is a reasonable posture on a trusted single-user machine behind a firewall, and a
-bad one on a shared or portable one.
+**The API server binds `0.0.0.0` and `terminal.backend` is `local`, so anyone who can reach
+port 8642 with the `API_SERVER_KEY` can run commands inside the container.** They run as
+the container's `hermes` user, not as your Mac user, and see none of the Mac's files except
+`~/.hermes`. That still includes every API key and messaging account, and the other
+containers on the network.
 
 Tightening options, in increasing order of cost:
 
-- `-e API_SERVER_HOST=127.0.0.1` on the create — loopback only
+- `-p 127.0.0.1:8642:8642` on the create — this Mac only (`API_SERVER_HOST=127.0.0.1`
+  would be the container's own loopback and break the published port)
 - firewall the port
 - `terminal.backend: docker` — sandbox the execution itself
 

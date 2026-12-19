@@ -47,8 +47,8 @@ if [ -r "$SITE" ]; then
 elif [ -r "$SITE.example" ]; then
   run /bin/cp "$SITE.example" "$SITE"
   did "container/site.conf created from the example"
-  warn "EDIT container/site.conf before relying on it — it holds placeholder values"
-  warn "  network/subnet/gateway/DNS domain must match this machine"
+  warn "EDIT container/site.conf before relying on it — it names the container network"
+  warn "  the network must exist on this machine"
 else
   warn "neither container/site.conf nor site.conf.example exists — the boot path will fail"
   exit 1
@@ -79,33 +79,13 @@ say "symlinks (host-only files)"
 link "$REPO/bin/hermes" "$HOME/.local/bin/hermes"
 link "$REPO/skills/hermes-container-upgrade" "$HOME/.claude/skills/hermes-container-upgrade"
 
-# ---------------------------------------------------------------- zai plugin
-# THE ONE FILE THAT MUST BE A COPY. The container mounts only ~/.hermes; a
-# symlink pointing at ~/GitHub dangles inside it and the plugin silently stops
-# loading, taking the z.ai 1210 guard with it. See docs/traps.md.
-say "zai plugin (copied, not linked — the container cannot follow a symlink out of /opt/data)"
-ZAI_SRC="$REPO/plugins/model-providers/zai/__init__.py"
-ZAI_DST="$HOME/.hermes/plugins/model-providers/zai/__init__.py"
-if [ -L "${ZAI_DST:h}" ] || [ -L "$ZAI_DST" ]; then
-  warn "$ZAI_DST is a symlink — that breaks inside the container; replacing with a real file"
-  run /bin/rm -f "$ZAI_DST" "${ZAI_DST:h}"
-fi
-run /bin/mkdir -p "${ZAI_DST:h}"
-if /usr/bin/cmp -s "$ZAI_SRC" "$ZAI_DST"; then
-  ok "$ZAI_DST matches repo"
-else
-  run /bin/cp "$ZAI_SRC" "$ZAI_DST" && did "$ZAI_DST updated from repo"
-  # A stale .pyc would shadow the new source on the next import.
-  [ -d "${ZAI_DST:h}/__pycache__" ] && run /bin/rm -rf "${ZAI_DST:h}/__pycache__"
-fi
-
 # ---------------------------------------------------------------- LaunchAgents
 # Rendered, not linked: launchd reads these at load time and a repo path in
 # ~/Library/LaunchAgents is no more reviewable than a copy.
 #
 # Order matters. The upgrade agent is RunAtLoad=false and bootstrapping it has
 # no side effects. The hermes-agent is RunAtLoad=true: bootstrapping it runs
-# start-hermes.sh immediately, which may pkill and relaunch Ollama and will
+# start-hermes.sh immediately, which will
 # touch the running container. So it goes last, and only when its plist
 # actually changed.
 install_agent() {  # $1 = label
@@ -114,7 +94,7 @@ install_agent() {  # $1 = label
   local dst="$LAUNCHAGENTS/${label}.plist"
   local tmp="${TMPDIR:-/tmp}/${label}.plist.$$"
 
-  /usr/bin/sed "s|/Users/YOUR_USERNAME|$HOME|g" "$src" > "$tmp" || { warn "render failed: $label"; return 1; }
+  /usr/bin/sed -e "s|YOUR_REPO_PATH|$REPO|g" -e "s|/Users/YOUR_USERNAME|$HOME|g" "$src" > "$tmp" || { warn "render failed: $label"; return 1; }
 
   if /usr/bin/cmp -s "$tmp" "$dst"; then
     ok "$label unchanged"

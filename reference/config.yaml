@@ -12,11 +12,11 @@ database:
   journal_mode: delete
 
 model:
-  provider: zai          # the provider the bundled zai guard plugin wraps
+  provider: zai          # not `custom`: only this profile knows GLM-5.3 always thinks
 
 agent:
   # medium is rejected for GLM-5.3 on the standard z.ai endpoint (accepted on
-  # the coding endpoint). See plugins/model-providers/zai/__init__.py.
+  # the coding endpoint). Use low, high or max.
   reasoning_effort: low
 
 webapp:
@@ -27,6 +27,6 @@ webapp:
   port: 9119
 
 terminal:
-  # `local` runs dispatched work unsandboxed as your Mac user. Read the
+  # `local` runs commands inside the container, next to ~/.hermes. Read the
   # security section of docs/architecture.md before leaving this as-is.
   backend: local

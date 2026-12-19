@@ -70,27 +70,22 @@ curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8642/     # expect 404
 `404` means the server is up and reachable. `000` means connection refused — the ports
 were dropped.
 
-## Release tags vs rolling tags
+## Which release gets installed
 
-Pin to a version tag (`vYYYY.M.D`), not `latest` or `main`. Those two move without
-review — during one session `latest` had been republished ten minutes earlier. The
-script only ever considers tags matching `^v20\d\d\.\d+\.\d+(\.\d+)?$` and picks the
-newest by publish date.
-
-Available tags: https://hub.docker.com/r/nousresearch/hermes-agent/tags
+The script installs GitHub's latest stable release, only if it is newer than the running
+version. Pre-releases and the rolling Docker tags (`latest`, `main`) are never used. A
+release that failed verification is recorded in
+`~/Library/Application Support/HermesAgent/failed-tag` and skipped until a newer one
+appears; `--force` retries it.
 
 ## What rollback can and cannot undo
 
-The script snapshots state with `hermes backup --quick` (config, `state.db`, `.env`,
-auth, cron) into `~/.hermes/backups/` plus a plain copy of `config.yaml`, then restores
-the config on rollback.
-
-Be honest with the user about the limit: **a config auto-migration is not reversible by
-running the old image again.** Hermes migrates `_config_version` on first run of a new
-build (42 → 44 on one upgrade). Rolling the image back and restoring the old
-`config.yaml` recovers the common case, but anything the newer build wrote into other
-databases stays written. If an upgrade goes badly wrong, the `--quick` zip is the real
-recovery artifact.
+With the container removed, the script copies `config.yaml` and the top-level databases to
+`~/.hermes/backups/pre-upgrade/`, and puts them back before starting the old version. That
+undoes config and database migrations. Anything that happened on the new version (about a
+minute) is lost, and files outside that set are not restored. Only the last upgrade's copy
+is kept. `hermes backup --quick` also leaves a snapshot in `~/.hermes/state-snapshots/`
+(config, `state.db`, `.env`, auth, cron).
 
 ## Verifying an upgrade
 
@@ -133,54 +128,18 @@ root-owned inside the container where the gateway runs as uid 10000. Use
 `container exec -u hermes hermes ...`, or the `hermes` wrapper on the Mac
 (`~/.local/bin/hermes`), which already does.
 
-## After upgrading, re-check local deviations
+## GLM-5.3 and error 1210
 
-This install carries workarounds for upstream bugs. When a new version lands, check
-whether they're still needed rather than carrying them forever:
-
-- `agent/reasoning_effort.py` — `GLM53_EFFORTS` includes `medium`, but z.ai's
-  `/api/paas/v4` rejects `medium` for `glm-5.3-flashx` (only `low`/`high`/`max` work).
-  That table was verified against the *coding* endpoint. Hence `agent.reasoning_effort: low`.
-  If upstream splits the vocabulary per endpoint, the pin can be relaxed.
-- `agent/error_classifier.py` — `_REASONING_MANDATORY_PATTERN` is the bare literal
-  `"reasoning is mandatory"`, so z.ai's differently-worded rejection never triggers the
-  self-heal in `turn_recovery.py`.
-
-### The zai guard plugin
-
-`~/.hermes/plugins/model-providers/zai/__init__.py` closes both of the above at the
-source, by wrapping the bundled profile's `build_api_kwargs_extras` so the offending
-request is never sent:
-
-- a `thinking: {"type": "disabled"}` is dropped for GLM-5.3 (which always reasons), so
-  the truncation-continuation path can't produce a 400 the classifier won't recognise;
-- `reasoning_effort` is clamped to low/high/max off the coding endpoint.
-
-It survives image upgrades — user plugins load after bundled ones and
-`register_provider` is last-writer-wins. Because it wraps rather than subclasses, it
-inherits `env_vars`/`base_url`/`aliases`/`fallback_models` from upstream and becomes a
-no-op if upstream fixes either bug.
-
-**After an upgrade, re-run this** to confirm the guard still installs against the new
-build (it should print `{} {}` — no `thinking` key):
-
-```
-container exec -u hermes hermes /opt/hermes/.venv/bin/python -c '
-from providers import get_provider_profile
-p = get_provider_profile("zai")
-print(getattr(p, "_local_1210_guard", False),
-      p.build_api_kwargs_extras(reasoning_config={"enabled": False, "effort": "none"},
-                                model="glm-5.3-flashx",
-                                base_url="https://api.z.ai/api/paas/v4"))'
-```
+Keep `model.provider: zai`. With `custom` and the z.ai URL, a turn that tries to switch
+thinking off fails with 1210 ("thinking cannot be disabled"). Also keep
+`agent.reasoning_effort` at low, high or max: the standard endpoint rejects `medium`.
 
 ## Manual procedure, if the script is unavailable
 
 ```sh
 export HERMES_CONF="$HOME/GitHub/hermes-deploy/container/hermes-container.conf"
 source "$HERMES_CONF"          # HERMES_CONF is what hermes_set_tag() rewrites
-container exec -u hermes hermes /opt/hermes/.venv/bin/hermes backup --quick \
-    -o /opt/data/backups/pre-upgrade-$(date +%Y%m%d-%H%M%S).zip
+container exec -u hermes hermes /opt/hermes/.venv/bin/hermes backup --quick
 container image pull --platform linux/arm64 nousresearch/hermes-agent:<TAG>
 container stop hermes && sleep 3 && container rm hermes && sleep 1
 hermes_container_create <TAG>          # carries the ports, mount and network

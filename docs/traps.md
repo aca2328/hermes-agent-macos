@@ -71,20 +71,15 @@ unset variable aborts loudly instead of writing to the wrong file. `verify.sh` a
 it by calling `hermes_set_tag` with the tag it already has: a content no-op that proves
 the path resolved.
 
-## 4. The zai plugin cannot be a symlink
+## 4. Nothing the container reads can be a symlink into this repo
 
 `/Users/YOUR_USERNAME/GitHub` does not exist inside the container — the only mount is
-`~/.hermes` → `/opt/data`. Symlink `~/.hermes/plugins/model-providers/zai/__init__.py`
-into this repo and it dangles on the inside: the plugin silently stops loading, the
-z.ai 1210 guard goes with it, and GLM-5.3 turns start failing with a misleading
-"thinking cannot be disabled" 400.
+`~/.hermes` → `/opt/data`. A symlink under `~/.hermes` that points here dangles on the
+inside, with no error. Copy such files instead, and never edit only one of the copies.
 
-So `install.sh` **copies** it. That makes it the one artifact with two copies, hence the
-one that can drift — which is precisely what `verify.sh`'s first check is for. Edit the
-repo copy and re-run `install.sh`; never edit the `~/.hermes` copy directly.
-
-Related: `install.sh` clears `__pycache__` after updating the file, because a stale
-`.pyc` shadows the new source on the next import.
+GLM-5.3 needs `model.provider: zai`, not `custom` with the z.ai URL. Only the `zai`
+profile knows the model always thinks; with `custom`, some turns fail with error 1210
+("thinking cannot be disabled"). Keep `agent.reasoning_effort` at low, high or max.
 
 ## 5. Each recreate takes the next IP on `<your-network>`
 
@@ -123,3 +118,10 @@ it. `verify.sh` deliberately does not flag it.
 
 Root-created files under `/opt/data` are unwritable by the gateway (uid 10000). Always
 pass `-u hermes`. `bin/hermes` already does.
+
+## 10. Deleting `gateway.sock` on a live gateway hangs the CLI
+
+The gateway keeps running and every platform stays connected, but `hermes -z` and other
+CLI commands wait forever. Only a container restart brings the socket back. That is why
+`hermes_run_args()` (the flags) is separate from `hermes_container_create()` (which clears
+a stale socket): `verify.sh` once called the second one just to read the flags.

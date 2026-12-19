@@ -2,14 +2,13 @@
 # verify.sh — the drift guard this repo exists for.
 #
 # Checks, in order:
-#   1. the zai plugin in ~/.hermes matches the repo copy (the only artifact that
-#      is copied rather than symlinked, so the only one that CAN drift)
-#   2. the symlinked host-only files still point into this repo
-#   3. both LaunchAgents resolve to scripts inside this repo
-#   4. hermes_set_tag() rewrites THIS repo's conf, not a stale path elsewhere
-#   5. the run flags still resolve through site.conf -- network, both ports,
-#      and the mount survive, and the deprecated dashboard stays off
-#   6. the gateway actually answers on the Mac: 8642 -> 200, 9119 -> 302
+#   1. the symlinked host-only files still point into this repo
+#   2. both LaunchAgents resolve to scripts inside this repo
+#   3. hermes_set_tag() rewrites THIS repo's conf, not a stale path elsewhere
+#   4. the run flags still resolve through site.conf, and the deprecated
+#      dashboard stays off
+#   5. the gateway answers on the Mac, the Webapp is what serves 9119, and the
+#      control socket the CLI needs is there
 #
 # Exit 0 = everything green, 1 = at least one check failed.
 
@@ -23,24 +22,7 @@ pass() { print -r -- "  PASS  $*"; }
 fail() { print -r -- "  FAIL  $*"; FAILED=1; }
 section() { print -r -- ""; print -r -- "$*"; }
 
-# ---------------------------------------------------------------- 1. drift
-section "zai plugin (repo vs live ~/.hermes copy)"
-ZAI_SRC="$REPO/plugins/model-providers/zai/__init__.py"
-ZAI_DST="$HOME/.hermes/plugins/model-providers/zai/__init__.py"
-# Compare the FILE, not the directory: ~/.hermes/.../zai/ also holds __pycache__,
-# which is not and must not be in the repo.
-if [ ! -f "$ZAI_DST" ]; then
-  fail "$ZAI_DST is missing — the z.ai 1210 guard is not installed"
-elif [ -L "$ZAI_DST" ]; then
-  fail "$ZAI_DST is a symlink — it dangles inside the container; run ./install.sh"
-elif /usr/bin/cmp -s "$ZAI_SRC" "$ZAI_DST"; then
-  pass "identical"
-else
-  fail "DRIFT — repo and ~/.hermes disagree:"
-  /usr/bin/diff "$ZAI_SRC" "$ZAI_DST" | /usr/bin/sed 's/^/        /'
-fi
-
-# ---------------------------------------------------------------- 2. symlinks
+# ---------------------------------------------------------------- 1. symlinks
 section "symlinked host-only files"
 check_link() {  # $1 = link, $2 = expected target
   if [ ! -L "$1" ]; then
@@ -54,7 +36,7 @@ check_link() {  # $1 = link, $2 = expected target
 check_link "$HOME/.local/bin/hermes" "$REPO/bin/hermes"
 check_link "$HOME/.claude/skills/hermes-container-upgrade" "$REPO/skills/hermes-container-upgrade"
 
-# ---------------------------------------------------------------- 3. launchd
+# ---------------------------------------------------------------- 2. launchd
 section "LaunchAgents point into the repo"
 for label in com.nousresearch.hermes-agent com.nousresearch.hermes-upgrade; do
   out="$(/bin/launchctl print "$DOMAIN/$label" 2>/dev/null)"
@@ -70,7 +52,7 @@ for label in com.nousresearch.hermes-agent com.nousresearch.hermes-upgrade; do
   fi
 done
 
-# ---------------------------------------------------------------- 4. set_tag
+# ---------------------------------------------------------------- 3. set_tag
 section "hermes_set_tag() rewrites this repo's conf"
 # This is the check that `hermes-upgrade.sh --check` can never make: --check
 # exits at "up to date", long before set_tag runs. Writing the tag back over
@@ -90,18 +72,13 @@ else
   pass "targets $REPO/container/hermes-container.conf"
 fi
 
-# ---------------------------------------------------------------- 5. run flags
+# ---------------------------------------------------------------- 4. run flags
 section "run flags survive site.conf resolution"
-# Check 4 exercises hermes_set_tag, which never reads site.conf -- so it proves
-# nothing about the site values. This echoes the create command instead of
-# running it, and asserts every flag that has gone missing before.
-# CONTAINER_BIN is stubbed to /bin/echo so the REAL hermes_container_create runs
-# and prints exactly the argv it would have executed.
+# Asserts every flag that has gone missing before.
 FLAGS="$(zsh -c '
   HERMES_CONF="'"$REPO"'/container/hermes-container.conf"
   source "$HERMES_CONF" || exit 1
-  CONTAINER_BIN=/bin/echo
-  hermes_container_create
+  hermes_run_args "$HERMES_IMAGE_TAG" && print -r -- "${reply[@]}"
 ' 2>&1)"
 if [ -z "$FLAGS" ]; then
   fail "could not resolve the run flags — is container/site.conf present?"
@@ -127,19 +104,29 @@ else
   fi
 fi
 
-# ---------------------------------------------------------------- 6. live
+# ---------------------------------------------------------------- 5. live
 section "gateway is reachable on the Mac (published ports)"
-probe() {  # $1 = url, $2 = expected code, $3 = what it is
-  local code
-  code="$(/usr/bin/curl -s -o /dev/null -w '%{http_code}' -m 10 "$1" 2>/dev/null)"
-  if [ "$code" = "$2" ]; then
-    pass "$3 $1 -> $code"
+HERMES_CONF="$REPO/container/hermes-container.conf"
+source "$HERMES_CONF" || exit 1
+for p in api webapp; do
+  if hermes_port_ok $p; then
+    pass "$p answers"
   else
-    fail "$3 $1 -> ${code:-no response} (expected $2) — are -p 8642 / -p 9119 on the create?"
+    fail "$p does not answer as expected — are -p 8642 / -p 9119 on the create?"
   fi
-}
-probe "http://localhost:8642/health" 200 "API server "
-probe "http://localhost:9119/"       302 "Webapp     "
+done
+# Both the Webapp and the old dashboard answer 302, so ask the gateway.
+if "$CONTAINER_BIN" exec -u hermes "$HERMES_CONTAINER" /opt/hermes/.venv/bin/hermes webapp --status 2>/dev/null \
+     | /usr/bin/grep -q '^Serving'; then
+  pass "the Webapp is serving"
+else
+  fail "the Webapp is not serving — run: hermes webapp --status"
+fi
+if [ -S "$HOME/.hermes/gateway.sock" ]; then
+  pass "control socket present"
+else
+  fail "~/.hermes/gateway.sock is missing — the hermes CLI will hang; restart the container"
+fi
 
 print -r -- ""
 if [ $FAILED -eq 0 ]; then
