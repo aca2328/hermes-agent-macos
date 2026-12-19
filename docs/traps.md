@@ -24,16 +24,28 @@ curl -s -o /dev/null -w '%{http_code}\n' http://localhost:8642/health   # 200
 curl -s -o /dev/null -w '%{http_code}\n' http://localhost:9119/         # 302
 ```
 
-## 2. `HERMES_DASHBOARD=1` must be a container env var, not a `.env` entry
+## 2. `HERMES_DASHBOARD=1` blocks the Webapp
 
-The s6 dashboard service reads it through `with-contenv`, i.e. from the **container**
-environment. `~/.hermes/.env` is read only by the Python process, so s6 sees nothing,
-the run script exits 0, and the slot is marked permanently down — a supervised dashboard
-with no dashboard behind it, and no error.
+The gateway serves the Webapp on 9119, switched on in `~/.hermes/config.yaml`:
 
-So it is `-e HERMES_DASHBOARD=1` on the create. The dashboard's *basic-auth credentials*
-go the other way: the Python process does read `.env`, so they belong there, and no
-secret is duplicated into the conf file or the process list.
+```yaml
+webapp:
+  enabled: true
+  host: 0.0.0.0   # 127.0.0.1 would be the container's own loopback
+  port: 9119
+```
+
+The deprecated dashboard uses the same port. With `-e HERMES_DASHBOARD=1` on the create
+it binds first, and the Webapp stays off with `Address already in use`. Both answer `302`
+on `/`, so a probe looks healthy either way. To see which one is serving:
+
+```sh
+container exec hermes hermes webapp --status
+```
+
+The Webapp refuses to listen on `0.0.0.0` without a login. Set one with
+`hermes webapp password` (stores a hash in `config.yaml`), or with the
+`HERMES_DASHBOARD_BASIC_AUTH_*` variables in `~/.hermes/.env`, which kept their old names.
 
 ## 3. `hermes_set_tag()` must rewrite the conf that was actually sourced
 

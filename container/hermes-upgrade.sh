@@ -10,6 +10,10 @@
 # Oct 2026) are considered. The rolling `latest`/`stable`/`main` tags and the
 # `-desktop`/`rc.` variants are deliberately ignored: they move without review.
 #
+# Disk: only the host platform is pulled, the upgrade stops before touching
+# anything if free space is low, and a verified upgrade deletes every hermes
+# image except the new tag and the one it replaced (the rollback target).
+#
 # Exit: 0 = up to date or upgrade verified · 1 = upgrade failed, rolled back
 #       2 = upgrade failed AND rollback failed (needs a human) · 3 = setup error
 
@@ -106,7 +110,17 @@ if [ "$MODE" = "check" ]; then
   exit 0
 fi
 
+
 # ---------------------------------------------------------------- upgrade
+# A pull that runs out of disk takes the live gateway's writes down with it.
+MIN_FREE_KB=$((10 * 1024 * 1024))
+FREE_KB="$(/bin/df -k "$HOME" | /usr/bin/awk 'NR==2 {print $4}')"
+if (( ${FREE_KB:-0} < MIN_FREE_KB )); then
+  log "FAILED: only $((${FREE_KB:-0} / 1024 / 1024)) GiB free, need 10 — nothing was changed"
+  notify "Hermes upgrade blocked" "Less than 10 GiB free — $NEW not installed"
+  exit 1
+fi
+
 STAMP="$(date '+%Y%m%d-%H%M%S')"
 log "backing up state before upgrading"
 cexec "$HERMES_BIN" backup --quick -o "/opt/data/backups/pre-upgrade-${CUR}-${STAMP}.zip" >>"$LOG" 2>&1 \
@@ -116,7 +130,8 @@ cexec "$HERMES_BIN" backup --quick -o "/opt/data/backups/pre-upgrade-${CUR}-${ST
   || log "WARNING: could not copy config.yaml aside — rollback will not restore it"
 
 log "pulling ${HERMES_IMAGE_REPO}:${NEW}"
-if ! "$CONTAINER_BIN" image pull "${HERMES_IMAGE_REPO}:${NEW}" >>"$LOG" 2>&1; then
+# Without --platform, every architecture in the manifest is unpacked (~4.7 GB each).
+if ! "$CONTAINER_BIN" image pull --platform linux/arm64 "${HERMES_IMAGE_REPO}:${NEW}" >>"$LOG" 2>&1; then
   log "FAILED: pull — nothing was changed"
   notify "Hermes upgrade failed" "Could not pull $NEW"
   exit 1
@@ -200,5 +215,31 @@ fi
 
 hermes_set_tag "$NEW"
 log "UPGRADE OK: $CUR -> $NEW (all checks passed)"
+
+# The pm store persists under /opt/data, but each image ships its own lock.json:
+# a new or re-pinned required tool (e.g. pnpm) shows as "✗ NAME: not installed"
+# or "outdated" and nothing installs it. Optional tools print "?" and are left alone.
+PM_MISSING=(${(f)"$(cexec "$HERMES_BIN" pm doctor 2>/dev/null \
+  | /usr/bin/sed -nE 's/^✗ ([^ :]+): (not installed|outdated|legacy fact).*/\1/p')"})
+if (( ${#PM_MISSING} )); then
+  log "pm: installing missing/outdated tools: ${PM_MISSING[*]}"
+  cexec "$HERMES_BIN" pm install "${PM_MISSING[@]}" >>"$LOG" 2>&1 \
+    || { log "WARNING: hermes pm install ${PM_MISSING[*]} failed"
+         notify "Hermes upgraded with warnings" "pm install failed: ${PM_MISSING[*]}"; }
+fi
+
+# Keep $NEW and its rollback target. On --force CUR = NEW, so the previous tag
+# is unknown: delete nothing rather than lose it.
+if [ "$CUR" != "$NEW" ]; then
+  "$CONTAINER_BIN" image list \
+    | /usr/bin/awk -v repo="$HERMES_IMAGE_REPO" -v a="$NEW" -v b="$CUR" \
+        '$1 == repo && $2 != a && $2 != b {print $1 ":" $2}' \
+    | while read -r OLD_IMAGE; do
+        log "deleting old image $OLD_IMAGE"
+        "$CONTAINER_BIN" image delete "$OLD_IMAGE" >>"$LOG" 2>&1 \
+          || log "WARNING: could not delete $OLD_IMAGE"
+      done
+fi
+
 notify "Hermes upgraded" "$CUR → $NEW — all checks passed"
 exit 0

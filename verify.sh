@@ -8,7 +8,7 @@
 #   3. both LaunchAgents resolve to scripts inside this repo
 #   4. hermes_set_tag() rewrites THIS repo's conf, not a stale path elsewhere
 #   5. the run flags still resolve through site.conf -- network, both ports,
-#      the mount and the dashboard env var all survive
+#      and the mount survive, and the deprecated dashboard stays off
 #   6. the gateway actually answers on the Mac: 8642 -> 200, 9119 -> 302
 #
 # Exit 0 = everything green, 1 = at least one check failed.
@@ -109,7 +109,6 @@ else
   missing=""
   print -r -- "$FLAGS" | /usr/bin/grep -q -- "-p 8642:8642"        || missing="$missing -p8642"
   print -r -- "$FLAGS" | /usr/bin/grep -q -- "-p 9119:9119"        || missing="$missing -p9119"
-  print -r -- "$FLAGS" | /usr/bin/grep -q -- "-e HERMES_DASHBOARD=1" || missing="$missing dashboard-env"
   print -r -- "$FLAGS" | /usr/bin/grep -q -- "/opt/data"           || missing="$missing mount"
   print -r -- "$FLAGS" | /usr/bin/grep -qE -- "--network [^ ]+"    || missing="$missing network"
   print -r -- "$FLAGS" | /usr/bin/grep -q -- "--network  *$"       && missing="$missing empty-network"
@@ -117,7 +116,14 @@ else
     fail "missing from the create:$missing"
     print -r -- "        $FLAGS"
   else
-    pass "network, both ports, mount and dashboard env all present"
+    pass "network, both ports and mount all present"
+  fi
+  # The old dashboard takes 9119 before the Webapp can; its / also answers 302,
+  # so the probe below cannot tell them apart.
+  if print -r -- "$FLAGS" | /usr/bin/grep -q -- "HERMES_DASHBOARD="; then
+    fail "HERMES_DASHBOARD is set on the create — it blocks the Webapp on 9119"
+  else
+    pass "deprecated dashboard is off"
   fi
 fi
 
@@ -133,7 +139,7 @@ probe() {  # $1 = url, $2 = expected code, $3 = what it is
   fi
 }
 probe "http://localhost:8642/health" 200 "API server "
-probe "http://localhost:9119/"       302 "dashboard  "
+probe "http://localhost:9119/"       302 "Webapp     "
 
 print -r -- ""
 if [ $FAILED -eq 0 ]; then

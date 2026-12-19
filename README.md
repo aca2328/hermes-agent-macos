@@ -22,8 +22,21 @@ cd hermes-agent-macos
 cp container/site.conf.example container/site.conf   # set network, subnet, gateway, DNS domain
 ./install.sh --dry-run
 ./install.sh
+```
+
+Then turn on the Webapp and set its login (the password is prompted for). It stays off
+until both are done:
+
+```sh
+bin/hermes config set webapp.enabled true
+bin/hermes config set webapp.host 0.0.0.0   # inside the container; the default is unreachable from the Mac
+bin/hermes config set webapp.port 9119      # the published port
+bin/hermes webapp password --username admin
+container stop hermes && container start hermes
 ./verify.sh
 ```
+
+Open `http://localhost:9119`.
 
 `install.sh` is idempotent. It never writes `~/.hermes/config.yaml` or `~/.hermes/.env`;
 use `.env.example` as the list of variable names.
@@ -34,8 +47,8 @@ One container, `hermes`, created only by `hermes_container_create()` in
 `container/hermes-container.conf`:
 
 - mount `~/.hermes` → `/opt/data` (the only mount)
-- `-p 8642` API server, `-p 9119` dashboard
-- `-e HERMES_DASHBOARD=1`
+- `-p 8642` API server, `-p 9119` Webapp (enabled by `webapp:` in `~/.hermes/config.yaml`)
+- `--memory 2G` (the 1 GiB default is too small with a TUI session open)
 - command `gateway run`
 
 Two LaunchAgents drive it:

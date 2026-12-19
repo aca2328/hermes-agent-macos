@@ -26,6 +26,7 @@ DENY=(
   'acadashb'
   'aviagent'
   'signal-cli'
+  'mac-health'
   'claude\.ai/code/session'
   'LOCAL-ONLY'
 )
@@ -146,7 +147,7 @@ if [ $SELFTEST -eq 1 ]; then
     print -r -- "user aca2328 lives here"
     print -r -- "domain m4.sdo.camerlo.org at camerlo"
     print -r -- "subnet 172.21.21.0/24"
-    print -r -- "siblings acadashb aviagent signal-cli"
+    print -r -- "siblings acadashb aviagent signal-cli mac-health"
     print -r -- "session https://claude.ai/code/session_01ABC"
     print -r -- "marker LOCAL-ONLY here"
     print -r -- "path /Users/somebody/GitHub/thing"

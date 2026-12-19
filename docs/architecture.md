@@ -23,8 +23,8 @@ things that look routine are not:
 | Name | `hermes` |
 | Network | `<your-network>` (pinned `<your-subnet>`, gateway `<your-gateway>`) |
 | Mount | `~/.hermes` → `/opt/data` (virtiofs) — **the only mount** |
-| Ports | `8642` API server, `9119` dashboard |
-| Env | `HERMES_DASHBOARD=1` (must be a `-e` flag — see [traps.md](traps.md)) |
+| Ports | `8642` API server, `9119` Webapp |
+| Memory | `--memory 2G` (the 1 GiB default runs out with a TUI session open) |
 | Image tag | `HERMES_IMAGE_TAG` in `container/hermes-container.conf` |
 
 All of this lives in exactly one place: `hermes_container_create()` in
@@ -47,9 +47,9 @@ copy: `bin/hermes` and `skills/hermes-container-upgrade`.
 | Port | Service | Expected probe |
 |---|---|---|
 | 8642 | API server | `curl -s -o /dev/null -w '%{http_code}' http://localhost:8642/health` → `200` |
-| 9119 | Dashboard | `curl -s -o /dev/null -w '%{http_code}' http://localhost:9119/` → `302` |
+| 9119 | Webapp (served by the gateway) | `curl -s -o /dev/null -w '%{http_code}' http://localhost:9119/` → `302` |
 
-Dashboard login is `admin`; the password is in `~/.hermes/generated_credentials.txt`
+Webapp login is `admin`; the password is in `~/.hermes/generated_credentials.txt`
 (runtime state, never in this repo).
 
 **These ports are invisible when missing.** Omit `-p` on the create and the gateway

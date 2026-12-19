@@ -19,6 +19,13 @@ agent:
   # the coding endpoint). See plugins/model-providers/zai/__init__.py.
   reasoning_effort: low
 
+webapp:
+  # The gateway serves the web UI. 0.0.0.0 is needed inside the container, and
+  # that bind requires a login: `hermes webapp password`. See docs/traps.md.
+  enabled: true
+  host: 0.0.0.0
+  port: 9119
+
 terminal:
   # `local` runs dispatched work unsandboxed as your Mac user. Read the
   # security section of docs/architecture.md before leaving this as-is.

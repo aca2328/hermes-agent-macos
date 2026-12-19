@@ -54,12 +54,12 @@ layout exists to prevent.
 The container must be created with its published ports:
 
 ```
--p 8642:8642    # dashboard / API server (HERMES_DASHBOARD=1, API_SERVER_ENABLED=true)
--p 9119:9119
+-p 8642:8642    # API server (API_SERVER_ENABLED=true)
+-p 9119:9119    # Webapp (webapp.enabled in ~/.hermes/config.yaml)
 ```
 
 Omitting them is silent and nasty: the gateway starts, `hermes status` looks perfectly
-healthy, the dashboard still answers on the *container* IP — but nothing is bound on the
+healthy, the Webapp still answers on the *container* IP — but nothing is bound on the
 Mac, so `localhost:8642` is dead. Nothing in the health checks catches it. After any
 recreate, confirm with:
 
@@ -181,7 +181,7 @@ export HERMES_CONF="$HOME/GitHub/hermes-deploy/container/hermes-container.conf"
 source "$HERMES_CONF"          # HERMES_CONF is what hermes_set_tag() rewrites
 container exec -u hermes hermes /opt/hermes/.venv/bin/hermes backup --quick \
     -o /opt/data/backups/pre-upgrade-$(date +%Y%m%d-%H%M%S).zip
-container image pull nousresearch/hermes-agent:<TAG>
+container image pull --platform linux/arm64 nousresearch/hermes-agent:<TAG>
 container stop hermes && sleep 3 && container rm hermes && sleep 1
 hermes_container_create <TAG>          # carries the ports, mount and network
 # wait for the gateway, then run the verification steps above
@@ -189,3 +189,7 @@ hermes_container_create <TAG>          # carries the ports, mount and network
 
 Roll back by re-running the last two lines with the previous tag and restoring the saved
 `config.yaml`.
+
+A verified scripted upgrade deletes all hermes images except the new tag and the one it
+replaced, so rolling back further re-pulls the image. Use `--platform` on any manual pull:
+without it, every architecture is unpacked, about 4.7 GB each.
